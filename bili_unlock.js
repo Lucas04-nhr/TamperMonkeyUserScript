@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         Bilibili Bangumi Area Unlock (self-hosted proxy)
+// @name         Bilibili Bangumi Area Unlock
 // @namespace    bili-unlock-for-self-hosted-proxy
-// @version      0.4.0
+// @version      0.6.0
 // @description  Send region-checked Bilibili bangumi API requests through your own reverse proxy
 // @match        https://www.bilibili.com/bangumi/play/*
 // @match        https://www.bilibili.com/bangumi/media/*
@@ -14,6 +14,8 @@
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
+// @grant        GM_deleteValue
+// @grant        GM_cookie
 // @grant        GM_registerMenuCommand
 // @grant        unsafeWindow
 // @connect      *
@@ -76,14 +78,21 @@
     console.warn('[area-unlock] No proxy server set. Use the userscript menu: "Set proxy server".');
   }
 
-  GM_registerMenuCommand('Set SESSDATA', () => {
-    const v = prompt('Paste the value of the SESSDATA cookie for bilibili.com', GM_getValue('sessdata', ''));
-    if (v !== null) GM_setValue('sessdata', v.trim());
+  // Fallback only: used when GM_cookie cannot read the live cookie
+  // (e.g. Violentmonkey). The prompt does not show the stored value.
+  GM_registerMenuCommand('Set SESSDATA (fallback)', () => {
+    const v = prompt('Paste the value of the SESSDATA cookie for bilibili.com.\nOnly needed if your userscript manager has no GM_cookie.');
+    if (v !== null && v.trim()) GM_setValue('sessdata', v.trim());
+  });
+
+  GM_registerMenuCommand('Clear stored SESSDATA', () => {
+    GM_deleteValue('sessdata');
+    alert('Stored SESSDATA removed.');
   });
 
   GM_registerMenuCommand('Set proxy token', () => {
-    const v = prompt('Paste the token configured in nginx', GM_getValue('token', ''));
-    if (v !== null) GM_setValue('token', v.trim());
+    const v = prompt('Paste the proxy token (the current value is not shown)');
+    if (v !== null && v.trim()) GM_setValue('token', v.trim());
   });
 
   // Return the proxy URL for a request that should be proxied, otherwise null.
@@ -102,20 +111,41 @@
     return proxy + u.pathname + u.search;
   }
 
-  // SESSDATA is HttpOnly, so it is not in document.cookie and must be set by hand.
-  function buildCookie() {
-    const sessdata = GM_getValue('sessdata', '');
+  // SESSDATA is HttpOnly, so it is not in document.cookie. Read the live
+  // cookie with GM_cookie (Tampermonkey); fall back to a stored copy.
+  function readSessdata() {
+    return new Promise((resolve) => {
+      const fallback = () => resolve(GM_getValue('sessdata', ''));
+      if (typeof GM_cookie === 'undefined' || !GM_cookie.list) return fallback();
+      try {
+        GM_cookie.list({ url: 'https://www.bilibili.com/', name: 'SESSDATA' }, (cookies, error) => {
+          if (!error && cookies && cookies.length) {
+            log('SESSDATA read from browser cookie');
+            resolve(cookies[0].value);
+          } else {
+            fallback();
+          }
+        });
+      } catch (e) {
+        fallback();
+      }
+    });
+  }
+
+  async function buildCookie() {
+    const sessdata = await readSessdata();
     return [document.cookie, sessdata && 'SESSDATA=' + sessdata].filter(Boolean).join('; ');
   }
 
-  function proxyRequest(url) {
+  async function proxyRequest(url) {
+    const cookie = await buildCookie();
     return new Promise((resolve, reject) => {
       GM_xmlhttpRequest({
         method: 'GET',
         url,
         timeout: 15000,
         headers: {
-          'X-Bili-Cookie': buildCookie(),
+          'X-Bili-Cookie': cookie,
           'X-Proxy-Token': GM_getValue('token', ''),
         },
         onload: (r) => {
