@@ -1,7 +1,7 @@
 !Title: Lucas's DNS Blocklist
 !Homepage: https://github.com/Lucas04-nhr
 !Description: This is a DNS blocklist for AdGuard Home, AdGuard DNS, and other DNS servers. It blocks malware websites, Sogou update servers, QQ hotfix patch servers, MIUI Guard servers, and my own websites.
-!Version: 1.4.0
+!Version: 1.5.0
 
 ! Sijiemakeding Malware Websites
 ||2144.cn^
@@ -130,20 +130,20 @@
 ||zuoqudashi.net^
 
 ! Sogou Update
-||get.sogou.com^$important
+||get.sogou.com^
 
 ! QQ Hotfix Patch website
-||qqpatch.gtimg.cn^$important
+||qqpatch.gtimg.cn^
 
 ! Fuck MIUI Guard
-||flash.sec.miui.com^$important
-||fraud-detection.engine.miui.com^$important
-||eps.caict.ac.cn^$important
-||gateway-papa.cloud.weizhi.com^$important
-||dm.wo.com.cn^$important
+||flash.sec.miui.com^
+||fraud-detection.engine.miui.com^
+||eps.caict.ac.cn^
+||gateway-papa.cloud.weizhi.com^
+||dm.wo.com.cn^
 
 ! My own websites
-@@||lucas04.top^$important
+@@||lucas04.top^
 
 ! Xiaomi Mimo Studio
 ||aistudio.xiaomimimo.com^$dnsrewrite=NOERROR;CNAME;mimo-pri-alisgp.alb.xiaomi.com
