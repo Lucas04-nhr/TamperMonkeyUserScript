@@ -1,10 +1,15 @@
 // ==UserScript==
-// @name         Bilibili Bangumi Area Unlock
+// @name         Bilibili Bangumi Area Unlock (self-hosted proxy)
 // @namespace    bili-unlock-for-self-hosted-proxy
-// @version      0.7.1
-// @description  Send region-checked Bilibili bangumi API requests through your own reverse proxy
+// @version      0.9.0
+// @description  Send region-checked Bilibili bangumi requests through your own reverse proxy, and switch the video/audio CDN on all video pages
+// @match        https://www.bilibili.com/video/*
 // @match        https://www.bilibili.com/bangumi/play/*
 // @match        https://www.bilibili.com/bangumi/media/*
+// @match        https://www.bilibili.com/list/*
+// @match        https://www.bilibili.com/festival/*
+// @match        https://www.bilibili.com/cheese/play/*
+// @match        https://www.bilibili.com/medialist/play/*
 // @icon         https://www.bilibili.com/favicon.ico
 // @updateURL    https://raw.githubusercontent.com/Lucas04-nhr/TamperMonkeyUserScript/main/bili_unlock.js
 // @downloadURL  https://raw.githubusercontent.com/Lucas04-nhr/TamperMonkeyUserScript/main/bili_unlock.js
@@ -164,6 +169,415 @@
     });
   }
 
+
+  // ---- CDN switching -------------------------------------------------------
+  // Host list and rewrite rules follow PiliPlus (lib/models/common/video/
+  // cdn_type.dart and lib/utils/video_utils.dart).
+
+  const CDN_HOSTS = [
+    ['upos-sz-mirrorali.bilivideo.com', 'ali（阿里云）'],
+    ['upos-sz-mirroralib.bilivideo.com', 'alib（阿里云）'],
+    ['upos-sz-mirroralio1.bilivideo.com', 'alio1（阿里云）'],
+    ['upos-sz-mirrorcos.bilivideo.com', 'cos（腾讯云）'],
+    ['upos-sz-mirrorcosb.bilivideo.com', 'cosb（腾讯云，VOD 加速）'],
+    ['upos-sz-mirrorcoso1.bilivideo.com', 'coso1（腾讯云）'],
+    ['upos-sz-mirrorhw.bilivideo.com', 'hw（华为云）'],
+    ['upos-sz-mirrorhwb.bilivideo.com', 'hwb（华为云）'],
+    ['upos-sz-mirrorhwo1.bilivideo.com', 'hwo1（华为云）'],
+    ['upos-sz-mirror08c.bilivideo.com', '08c（华为云）'],
+    ['upos-sz-mirror08h.bilivideo.com', '08h（华为云）'],
+    ['upos-sz-mirror08ct.bilivideo.com', '08ct（华为云）'],
+    ['upos-tf-all-hw.bilivideo.com', 'tf_hw（华为云）'],
+    ['upos-tf-all-tx.bilivideo.com', 'tf_tx（腾讯云）'],
+    ['upos-hz-mirrorakam.akamaized.net', 'akamai（Akamai 海外）'],
+    ['upos-sz-mirroraliov.bilivideo.com', 'aliov（阿里云海外）'],
+    ['upos-sz-mirrorcosov.bilivideo.com', 'cosov（腾讯云海外）'],
+    ['upos-sz-mirrorhwov.bilivideo.com', 'hwov（华为云海外）'],
+    ['cn-hk-eq-bcache-01.bilivideo.com', 'hk_bcache（B站香港）'],
+  ];
+  const AKAMAI_HOST = 'upos-hz-mirrorakam.akamaized.net';
+  const PROXY_TF_HOST = 'proxy-tf-all-ws.bilivideo.com';
+
+  // Mirror URLs whose host can be swapped. Akamai is left out: its URLs carry
+  // their own signature, so swapping to or from it gives HTTP 403.
+  const MIRROR_RE =
+    /^https?:\/\/(?:upos-\w+-(?!302)\w+|(?:upos|proxy)-tf-[^/]+)\.bilivideo\.com\/upgcxcode/;
+  const MCDN_TF_RE =
+    /^https?:\/\/(?:(?:\d{1,3}\.){3}\d{1,3}|[^/]+\.mcdn\.bilivideo\.(?:com|cn|net))(?::\d{1,5})?\/v\d\/resource/;
+
+  // api.bilibili.com endpoints that return play URLs.
+  const PLAYURL_PATHS = [
+    /^\/x\/player\/wbi\/playurl$/,
+    /^\/x\/player\/playurl$/,
+    /^\/pgc\/player\/web\/(v2\/)?playurl$/,
+    /^\/pugv\/player\/web\/playurl$/,
+  ];
+
+  const CDN_TEST_TTL = 12 * 3600 * 1000; // re-test after 12 hours
+  const CDN_TEST_BYTES = 512 * 1024; // bytes downloaded per host
+  const CDN_TEST_TIMEOUT = 4000; // ms per host
+
+  // Mode: 'auto' (fastest from the local test), 'original' (no change) or a host.
+  const getCdnMode = () => GM_getValue('cdnMode', 'auto');
+  const getCdnTest = () => GM_getValue('cdnTest', null);
+
+  function cdnTestFresh() {
+    const t = getCdnTest();
+    return !!(t && t.best && Date.now() - t.at < CDN_TEST_TTL);
+  }
+
+  // The host to switch to now, or null to keep Bilibili's URLs.
+  function targetHost() {
+    const mode = getCdnMode();
+    if (mode === 'original') return null;
+    if (mode !== 'auto') return mode;
+    if (!cdnTestFresh()) return null;
+    const best = getCdnTest().best;
+    return best === 'original' ? null : best;
+  }
+
+  function hostOf(url) {
+    try {
+      return new URL(url).host;
+    } catch (e) {
+      return '';
+    }
+  }
+
+  function withHost(url, host) {
+    const u = new URL(url);
+    u.protocol = 'https:';
+    u.hostname = host;
+    u.port = ''; // MCDN URLs use their own port (e.g. :4483)
+    return u.href;
+  }
+
+  // Choose the URL to play from one stream's URL list (PiliPlus getCdnUrl).
+  function pickUrl(urls, host) {
+    if (host === AKAMAI_HOST) return urls.find((u) => hostOf(u) === AKAMAI_HOST) || null;
+    let mcdnUpgcxcode = null;
+    let mcdnTf = null;
+    for (const url of urls) {
+      if (MIRROR_RE.test(url) && !/[?&]os=mcdn(?:&|$)/.test(url)) return withHost(url, host);
+      if (MCDN_TF_RE.test(url)) {
+        mcdnTf = mcdnTf || url;
+        continue;
+      }
+      if (url.includes('/upgcxcode/') && hostOf(url) !== AKAMAI_HOST) {
+        mcdnUpgcxcode = mcdnUpgcxcode || url;
+      }
+    }
+    if (mcdnUpgcxcode) return withHost(mcdnUpgcxcode, host);
+    if (mcdnTf) return 'https://' + PROXY_TF_HOST + '/?url=' + encodeURIComponent(mcdnTf);
+    return null;
+  }
+
+  // Rewrite one stream; the original URLs stay as backups.
+  function rewriteStream(item, host, urlKey, backupKeys) {
+    const main = item[urlKey];
+    if (typeof main !== 'string') return 0;
+    const backupKey = backupKeys.find((k) => Array.isArray(item[k])) || backupKeys[0];
+    const urls = [main, ...(Array.isArray(item[backupKey]) ? item[backupKey] : [])];
+    const next = pickUrl(urls, host);
+    if (!next || next === main) return 0;
+    const backups = [...new Set(urls.filter((u) => u !== next))];
+    for (const k of ['baseUrl', 'base_url', 'url']) if (k in item) item[k] = next;
+    item[backupKey] = backups;
+    if (backupKey === 'backupUrl' && 'backup_url' in item) item.backup_url = backups;
+    if (backupKey === 'backup_url' && 'backupUrl' in item) item.backupUrl = backups;
+    return 1;
+  }
+
+  // Walk any play-info object (video, bangumi, course, SSR) and rewrite
+  // every DASH and FLV stream. Returns the number of streams changed.
+  function transformPlayInfo(obj, host) {
+    let changed = 0;
+    const seen = new Set();
+    const dashItem = (i) => {
+      if (!i || typeof i !== 'object') return;
+      if (!cdnSample && typeof (i.baseUrl || i.base_url) === 'string') {
+        cdnSample = [i.baseUrl || i.base_url, ...(i.backupUrl || i.backup_url || [])];
+      }
+      if (host) changed += rewriteStream(i, host, 'baseUrl' in i ? 'baseUrl' : 'base_url', ['backupUrl', 'backup_url']);
+    };
+    const durlItem = (i) => {
+      if (i && typeof i === 'object' && host) changed += rewriteStream(i, host, 'url', ['backup_url', 'backupUrl']);
+    };
+    const walk = (o, depth) => {
+      if (!o || typeof o !== 'object' || depth > 8 || seen.has(o)) return;
+      seen.add(o);
+      if (o.dash && typeof o.dash === 'object') {
+        const d = o.dash;
+        // Video first, so the speed-test sample is a video stream.
+        (d.video || []).forEach(dashItem);
+        (d.audio || []).forEach(dashItem);
+        ((d.dolby && d.dolby.audio) || []).forEach(dashItem);
+        if (d.flac && d.flac.audio) dashItem(d.flac.audio);
+      }
+      if (Array.isArray(o.durl)) o.durl.forEach(durlItem);
+      if (Array.isArray(o.durls)) o.durls.forEach((x) => x && Array.isArray(x.durl) && x.durl.forEach(durlItem));
+      for (const k in o) if (k !== 'dash') walk(o[k], depth + 1);
+    };
+    walk(obj, 0);
+    if (cdnSample) scheduleCdnTest();
+    return changed;
+  }
+
+  function transformPlayInfoText(text) {
+    let obj;
+    try {
+      obj = JSON.parse(text);
+    } catch (e) {
+      return text;
+    }
+    const n = transformPlayInfo(obj, targetHost());
+    if (!n) return text;
+    log('CDN: switched', n, 'streams to', targetHost());
+    return JSON.stringify(obj);
+  }
+
+  function isPlayurl(raw) {
+    try {
+      const u = new URL(String(raw), win.location.href);
+      return u.hostname === 'api.bilibili.com' && PLAYURL_PATHS.some((re) => re.test(u.pathname));
+    } catch (e) {
+      return false;
+    }
+  }
+
+  // Play info embedded in page HTML or inline scripts (window.__playinfo__,
+  // playurlSSRData). Only the main URL of each stream is rewritten; backup
+  // URLs keep Bilibili's hosts so the player can still fall back.
+  const SLASH = '(?:/|\\\\/|\\\\u002[Ff])';
+  const MAIN_URL_IN_TEXT_RE = new RegExp(
+    '("(?:baseUrl|base_url|url)"\\s*:\\s*"https?:' + SLASH + SLASH + ')' +
+      '((?:upos-\\w+-(?!302)\\w+|(?:upos|proxy)-tf-[\\w-]+)\\.bilivideo\\.com)' +
+      '(?=' + SLASH + 'upgcxcode)',
+    'g'
+  );
+  const SAMPLE_IN_TEXT_RE = /"(?:baseUrl|base_url)"\s*:\s*"(https?:[^"]+?upgcxcode[^"]*)"/;
+
+  function decodeJsonUrl(s) {
+    return s.replace(/\\u002[Ff]/g, '/').replace(/\\u0026/g, '&').replace(/\\\//g, '/');
+  }
+
+  function transformPlayInfoInText(text) {
+    if (!cdnSample) {
+      const m = text.match(SAMPLE_IN_TEXT_RE);
+      if (m) {
+        cdnSample = [decodeJsonUrl(m[1])];
+        scheduleCdnTest();
+      }
+    }
+    const host = targetHost();
+    if (!host || host === AKAMAI_HOST) return text;
+    return text.replace(MAIN_URL_IN_TEXT_RE, (all, prefix) => prefix + host);
+  }
+
+  // Rewrite inline scripts of a normally loaded page before they run. The
+  // parser runs pending observer callbacks before executing each inline
+  // script, so the changed text is what executes.
+  function watchInlineScripts() {
+    const fix = (el) => {
+      if (!el || el.tagName !== 'SCRIPT' || el.src) return;
+      const text = el.textContent;
+      if (!text || !text.includes('upgcxcode')) return;
+      const next = transformPlayInfoInText(text);
+      if (next !== text) {
+        el.textContent = next;
+        log('CDN: rewrote embedded play info to', targetHost());
+      }
+    };
+    new MutationObserver((records) => {
+      for (const r of records) {
+        if (r.target && r.target.tagName === 'SCRIPT') fix(r.target);
+        r.addedNodes.forEach(fix);
+      }
+    }).observe(document, { childList: true, subtree: true });
+  }
+
+  // ---- Local speed test ----------------------------------------------------
+
+  let cdnSample = null; // URL list of one real stream, used for the test
+  let cdnTestRunning = false;
+  let cdnTestTimer = null;
+  let cdnStatusListener = null;
+
+  function scheduleCdnTest(force) {
+    if (cdnTestRunning || cdnTestTimer || !cdnSample) return;
+    if (!force && (getCdnMode() !== 'auto' || cdnTestFresh())) return;
+    // Let the page and the first segments load first.
+    cdnTestTimer = setTimeout(runCdnTest, force ? 0 : 5000);
+  }
+
+  async function measure(url) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), CDN_TEST_TIMEOUT);
+    const t0 = performance.now();
+    let bytes = 0;
+    try {
+      const res = await origFetch.call(win, url, {
+        headers: { Range: 'bytes=0-' + (CDN_TEST_BYTES - 1) },
+        signal: ctrl.signal,
+        cache: 'no-store',
+        credentials: 'omit',
+      });
+      if (!res.ok) return 0;
+      const reader = res.body.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        bytes += value.length;
+        if (bytes >= CDN_TEST_BYTES) {
+          reader.cancel().catch(() => {});
+          break;
+        }
+      }
+    } catch (e) {
+      // Timed out or failed: keep whatever was downloaded so far.
+    } finally {
+      clearTimeout(timer);
+    }
+    const seconds = (performance.now() - t0) / 1000;
+    return bytes >= 16 * 1024 ? bytes / seconds : 0;
+  }
+
+  async function runCdnTest() {
+    cdnTestTimer = null;
+    if (cdnTestRunning || !cdnSample) return;
+    cdnTestRunning = true;
+    notifyCdnStatus();
+
+    // The original URL is a candidate too: if it wins, nothing is changed.
+    const original = cdnSample[0];
+    const candidates = [['original', original]];
+    for (const [host] of CDN_HOSTS) {
+      const url = pickUrl(cdnSample, host);
+      if (url) candidates.push([host, url]);
+    }
+
+    const results = {};
+    for (const [key, url] of candidates) {
+      results[key] = Math.round(await measure(url));
+      log('CDN test', key, (results[key] / 1048576).toFixed(2), 'MB/s');
+    }
+    let best = 'original';
+    for (const key in results) if (results[key] > results[best]) best = key;
+    if (!results[best]) best = 'original';
+
+    GM_setValue('cdnTest', { at: Date.now(), best, results });
+    log('CDN test done, fastest:', best);
+    cdnTestRunning = false;
+    notifyCdnStatus();
+  }
+
+  // ---- Settings in the player ----------------------------------------------
+  // Added to the player's "更多播放设置" panel, like Bilibili Video CDN Switcher.
+
+  const UI_ID = 'area-unlock-cdn';
+
+  function speedText(bps) {
+    return bps ? (bps / 1048576).toFixed(1) + ' MB/s' : '失败';
+  }
+
+  function cdnLabel(host) {
+    if (host === 'original') return 'B站原始地址';
+    const e = CDN_HOSTS.find(([h]) => h === host);
+    return e ? e[1] : host;
+  }
+
+  function statusText() {
+    const mode = getCdnMode();
+    const t = getCdnTest();
+    if (cdnTestRunning) return '正在测速…';
+    if (mode === 'original') return '不修改 B站返回的地址';
+    if (mode !== 'auto') return '固定使用 ' + cdnLabel(mode);
+    if (!cdnTestFresh()) return cdnSample ? '尚未测速，本次使用 B站原始地址' : '等待播放地址后自动测速';
+    const time = new Date(t.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    return '最快：' + cdnLabel(t.best) + '（' + speedText(t.results[t.best]) + '，' + time + ' 测速）';
+  }
+
+  function notifyCdnStatus() {
+    if (cdnStatusListener) cdnStatusListener();
+  }
+
+  function buildCdnSettings() {
+    const wrap = document.createElement('div');
+    wrap.id = UI_ID;
+    wrap.style.cssText = 'padding:2px 0 8px;font-size:12px;';
+
+    const title = document.createElement('div');
+    title.className = 'bpx-player-ctrl-setting-others-title';
+    title.textContent = '视频 CDN';
+
+    const select = document.createElement('select');
+    select.style.cssText =
+      'width:100%;height:24px;margin:4px 0;padding:0 4px;border:none;border-radius:4px;' +
+      'background:rgba(255,255,255,.12);color:inherit;font-size:12px;outline:none;';
+    const options = [['auto', '自动（本地测速最快）'], ['original', 'B站原始地址（不修改）'], ...CDN_HOSTS];
+    for (const [value, label] of options) {
+      const o = document.createElement('option');
+      o.value = value;
+      o.textContent = label;
+      o.style.color = '#000';
+      select.appendChild(o);
+    }
+    select.value = getCdnMode();
+
+    const status = document.createElement('div');
+    status.style.cssText = 'opacity:.7;line-height:18px;';
+
+    const retest = document.createElement('span');
+    retest.textContent = '重新测速';
+    retest.style.cssText = 'color:#00aeec;cursor:pointer;';
+
+    const hint = document.createElement('div');
+    hint.style.cssText = 'opacity:.7;line-height:18px;';
+
+    const refresh = () => {
+      status.textContent = statusText();
+      retest.style.display = cdnSample && !cdnTestRunning ? '' : 'none';
+      if (getCdnMode() === 'auto' && cdnTestFresh()) {
+        const r = getCdnTest().results;
+        status.title = Object.keys(r)
+          .sort((a, b) => r[b] - r[a])
+          .map((k) => cdnLabel(k) + '：' + speedText(r[k]))
+          .join('\n');
+      } else {
+        status.title = '';
+      }
+    };
+    cdnStatusListener = refresh;
+
+    select.addEventListener('change', () => {
+      GM_setValue('cdnMode', select.value);
+      hint.textContent = '已保存。下次加载播放地址时生效，刷新页面可立即生效。';
+      if (select.value === 'auto') scheduleCdnTest();
+      refresh();
+    });
+    retest.addEventListener('click', () => {
+      scheduleCdnTest(true);
+      hint.textContent = '测速完成后，刷新页面即可使用新结果。';
+    });
+    // Keep the player's keyboard shortcuts and click handlers out of the way.
+    for (const type of ['keydown', 'keyup', 'click', 'mousedown', 'wheel']) {
+      wrap.addEventListener(type, (e) => e.stopPropagation());
+    }
+
+    wrap.append(title, select, status, retest, hint);
+    refresh();
+    return wrap;
+  }
+
+  // The player can rebuild its settings panel (episode switch, page change),
+  // so check now and then and add the settings again when missing.
+  function keepCdnSettings() {
+    setInterval(() => {
+      const panel = document.querySelector('#bilibili-player .bpx-player-ctrl-setting-others');
+      if (panel && !panel.querySelector('#' + UI_ID)) panel.appendChild(buildCdnSettings());
+    }, 1500);
+  }
+
   // ---- Hook fetch ----------------------------------------------------------
 
   const origFetch = win.fetch;
@@ -171,15 +585,33 @@
     const raw = typeof input === 'string' ? input : input && (input.href || input.url);
     const method = (init && init.method) || (input && input.method) || 'GET';
     const target = raw ? toProxyUrl(raw, method) : null;
-    if (!target) return origFetch.apply(this, arguments);
+    const playurl = !!raw && isPlayurl(raw);
 
-    return proxyRequest(target).then(
-      (r) =>
-        new win.Response(r.text, {
-          status: r.status,
-          headers: { 'Content-Type': 'application/json' },
-        })
-    );
+    if (target) {
+      return proxyRequest(target).then(
+        (r) =>
+          new win.Response(playurl ? transformPlayInfoText(r.text) : r.text, {
+            status: r.status,
+            headers: { 'Content-Type': 'application/json' },
+          })
+      );
+    }
+    if (!playurl) return origFetch.apply(this, arguments);
+
+    // Not proxied, but a play URL response: switch its CDN.
+    return origFetch.apply(this, arguments).then(async (res) => {
+      try {
+        const text = await res.clone().text();
+        const next = transformPlayInfoText(text);
+        if (next === text) return res;
+        const headers = new win.Headers(res.headers);
+        headers.delete('content-length');
+        headers.delete('content-encoding');
+        return new win.Response(next, { status: res.status, statusText: res.statusText, headers });
+      } catch (e) {
+        return res;
+      }
+    });
   };
 
   // ---- Hook XMLHttpRequest -------------------------------------------------
@@ -190,8 +622,42 @@
 
   XHR.open = function (method, url) {
     this.__areaUnlockTarget = toProxyUrl(url, method);
+    // Play URL responses that are not proxied are rewritten in the getters below.
+    this.__cdnPlayurl = !this.__areaUnlockTarget && isPlayurl(url);
+    this.__cdnText = undefined;
+    this.__cdnJsonDone = false;
     return origOpen.apply(this, arguments);
   };
+
+  const responseTextDesc = Object.getOwnPropertyDescriptor(XHR, 'responseText');
+  const responseDesc = Object.getOwnPropertyDescriptor(XHR, 'response');
+
+  Object.defineProperty(XHR, 'responseText', {
+    configurable: true,
+    enumerable: true,
+    get() {
+      const v = responseTextDesc.get.call(this);
+      if (!this.__cdnPlayurl || this.readyState !== 4 || typeof v !== 'string') return v;
+      if (this.__cdnText === undefined) this.__cdnText = transformPlayInfoText(v);
+      return this.__cdnText;
+    },
+  });
+
+  Object.defineProperty(XHR, 'response', {
+    configurable: true,
+    enumerable: true,
+    get() {
+      const v = responseDesc.get.call(this);
+      if (!this.__cdnPlayurl || this.readyState !== 4) return v;
+      if (this.responseType === '' || this.responseType === 'text') return this.responseText;
+      if (this.responseType === 'json' && v && typeof v === 'object' && !this.__cdnJsonDone) {
+        this.__cdnJsonDone = true;
+        const n = transformPlayInfo(v, targetHost());
+        if (n) log('CDN: switched', n, 'streams to', targetHost());
+      }
+      return v;
+    },
+  });
 
   XHR.send = function () {
     const target = this.__areaUnlockTarget;
@@ -205,6 +671,7 @@
 
     proxyRequest(target).then(
       (r) => {
+        if (isPlayurl(target.replace(getProxy(), 'https://api.bilibili.com'))) r.text = transformPlayInfoText(r.text);
         let body = r.text;
         if (xhr.responseType === 'json') {
           try {
@@ -291,7 +758,7 @@
             return;
           }
           log('page loaded via proxy', win.location.pathname);
-          document.write(r.responseText);
+          document.write(transformPlayInfoInText(r.responseText));
           document.close();
         },
         onerror: () => fallback('network error'),
@@ -300,5 +767,7 @@
     });
   }
 
+  watchInlineScripts();
   loadPageViaProxy();
+  keepCdnSettings();
 })();
