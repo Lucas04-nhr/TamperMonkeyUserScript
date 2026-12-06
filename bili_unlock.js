@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili Bangumi Area Unlock
 // @namespace    bili-unlock-for-self-hosted-proxy
-// @version      0.10.0
+// @version      0.11.0
 // @description  Send region-checked Bilibili bangumi API requests through your own reverse proxy
 // @match        https://www.bilibili.com/video/*
 // @match        https://www.bilibili.com/bangumi/play/*
@@ -10,6 +10,7 @@
 // @match        https://www.bilibili.com/festival/*
 // @match        https://www.bilibili.com/cheese/play/*
 // @match        https://www.bilibili.com/medialist/play/*
+// @match        https://search.bilibili.com/*
 // @icon         https://www.bilibili.com/favicon.ico
 // @updateURL    https://raw.githubusercontent.com/Lucas04-nhr/TamperMonkeyUserScript/main/bili_unlock.js
 // @downloadURL  https://raw.githubusercontent.com/Lucas04-nhr/TamperMonkeyUserScript/main/bili_unlock.js
@@ -42,12 +43,21 @@
     /^\/pgc\/view\/web\/ep\/list$/,
     /^\/x\/web-interface\/zone$/,
     /^\/pgc\/season\/episode\/web\/info$/,
+    // Paged episode list: marks every episode "受限" for overseas IPs.
+    /^\/pgc\/view\/web\/ep\/page$/,
+    // Search: region-limited bangumi are left out of results for overseas IPs.
+    /^\/x\/web-interface\/(wbi\/)?search\/(all\/v2|type)$/,
   ];
 
-  // www.bilibili.com pages whose HTML is rendered with the region already
-  // decided (the bangumi player ships an "AreaLimitPanel" in its SSR data).
-  // These pages are fetched again through the proxy and replace the original.
-  const PROXIED_PAGE = /^\/bangumi\/play\//;
+  // Pages whose HTML is rendered with the region already decided: the
+  // bangumi player ships an "AreaLimitPanel" in its SSR data, and the search
+  // page ships its first results. These pages are fetched again through the
+  // proxy and replace the original. `prefix` is the path on the proxy that
+  // nginx maps to that host.
+  const PROXIED_PAGES = [
+    { host: 'www.bilibili.com', path: /^\/bangumi\/play\//, prefix: '' },
+    { host: 'search.bilibili.com', path: /^\//, prefix: '/search-page' },
+  ];
 
   const DEBUG = true;
 
@@ -760,7 +770,10 @@
 
   function loadPageViaProxy() {
     const proxy = getProxy();
-    if (!proxy || !PROXIED_PAGE.test(win.location.pathname)) return;
+    const page = PROXIED_PAGES.find(
+      (p) => p.host === win.location.hostname && p.path.test(win.location.pathname)
+    );
+    if (!proxy || !page) return;
 
     try {
       if (sessionStorage.getItem(BYPASS_KEY)) {
@@ -779,7 +792,7 @@
     // browser then ignores document.write() for the rest of this page load.
     document.open();
 
-    const target = proxy + win.location.pathname + win.location.search;
+    const target = proxy + page.prefix + win.location.pathname + win.location.search;
     const fallback = (why) => {
       console.warn('[area-unlock] Page proxy failed:', why);
       pageViaProxy = false;
