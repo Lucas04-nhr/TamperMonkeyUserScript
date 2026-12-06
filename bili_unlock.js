@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili Bangumi Area Unlock
 // @namespace    bili-unlock-for-self-hosted-proxy
-// @version      0.11.0
+// @version      0.12.1
 // @description  Send region-checked Bilibili bangumi API requests through your own reverse proxy
 // @match        https://www.bilibili.com/video/*
 // @match        https://www.bilibili.com/bangumi/play/*
@@ -11,6 +11,8 @@
 // @match        https://www.bilibili.com/cheese/play/*
 // @match        https://www.bilibili.com/medialist/play/*
 // @match        https://search.bilibili.com/*
+// @match        https://www.bilibili.com/
+// @match        https://www.bilibili.com/?*
 // @icon         https://www.bilibili.com/favicon.ico
 // @updateURL    https://raw.githubusercontent.com/Lucas04-nhr/TamperMonkeyUserScript/main/bili_unlock.js
 // @downloadURL  https://raw.githubusercontent.com/Lucas04-nhr/TamperMonkeyUserScript/main/bili_unlock.js
@@ -170,6 +172,16 @@
           'X-Proxy-Token': GM_getValue('token', ''),
         },
         onload: (r) => {
+          // Only a JSON answer from the proxy itself counts. A redirect away
+          // from it (nginx refuses paths it does not know, or the token) or
+          // any other answer means: send the request directly instead.
+          const finalUrl = r.finalUrl || url;
+          const isJson = /content-type:\s*application\/json/i.test(r.responseHeaders || '');
+          if (r.status !== 200 || !isJson || !finalUrl.startsWith(getProxy())) {
+            console.warn('[area-unlock] Proxy refused', url, '- status', r.status, '- sending directly');
+            reject(new Error('proxy refused'));
+            return;
+          }
           log('proxied', url, r.status);
           resolve({ status: r.status, text: r.responseText });
         },
@@ -646,19 +658,26 @@
     const target = raw ? toProxyUrl(raw, method) : null;
     const playurl = !!raw && isPlayurl(raw);
 
+    const self = this;
+    const args = arguments;
     if (target) {
       return proxyRequest(target).then(
         (r) =>
           new win.Response(playurl ? transformPlayInfoText(r.text) : r.text, {
             status: r.status,
             headers: { 'Content-Type': 'application/json' },
-          })
+          }),
+        () => fetchDirect(self, args, playurl)
       );
     }
-    if (!playurl) return origFetch.apply(this, arguments);
+    return fetchDirect(self, args, playurl);
+  };
+
+  function fetchDirect(self, args, playurl) {
+    if (!playurl) return origFetch.apply(self, args);
 
     // Not proxied, but a play URL response: switch its CDN.
-    return origFetch.apply(this, arguments).then(async (res) => {
+    return origFetch.apply(self, args).then(async (res) => {
       try {
         const text = await res.clone().text();
         const next = transformPlayInfoText(text);
@@ -671,7 +690,7 @@
         return res;
       }
     });
-  };
+  }
 
   // ---- Hook XMLHttpRequest -------------------------------------------------
 
@@ -681,6 +700,7 @@
 
   XHR.open = function (method, url) {
     this.__areaUnlockTarget = toProxyUrl(url, method);
+    this.__areaUnlockUrl = url;
     // Play URL responses that are not proxied are rewritten in the getters below.
     this.__cdnPlayurl = !this.__areaUnlockTarget && isPlayurl(url);
     this.__cdnText = undefined;
@@ -723,6 +743,7 @@
     if (!target) return origSend.apply(this, arguments);
 
     const xhr = this;
+    const sendArgs = arguments;
     const define = (key, value) =>
       Object.defineProperty(xhr, key, { configurable: true, get: () => value });
     const fire = (type) =>
@@ -753,11 +774,9 @@
         fire('loadend');
       },
       () => {
-        define('readyState', 4);
-        define('status', 0);
-        fire('readystatechange');
-        fire('error');
-        fire('loadend');
+        // Proxy refused or failed: send the original request after all.
+        xhr.__cdnPlayurl = isPlayurl(xhr.__areaUnlockUrl);
+        origSend.apply(xhr, sendArgs);
       }
     );
   };
@@ -832,8 +851,91 @@
     });
   }
 
+  // ---- BewlyCat search page -------------------------------------------------
+  // BewlyCat shows its own search results at www.bilibili.com/?page=SearchResults
+  // and fetches them from its extension background, out of reach of this
+  // script, so region-limited bangumi and films are missing there. Offer links
+  // to Bilibili's own search page, which this script does proxy.
+
+  const BEWLY_BAR_ID = 'area-unlock-search-links';
+  // BewlyCat's category tabs; the links go right below them.
+  const BEWLY_TABS_SELECTOR = '.search-category-control.bew-segment-control';
+
+  // BewlyCat may render inside a shadow root, so look there too.
+  function findDeep(selector, root = document) {
+    const hit = root.querySelector(selector);
+    if (hit) return hit;
+    for (const el of root.querySelectorAll('*')) {
+      if (el.shadowRoot) {
+        const found = findDeep(selector, el.shadowRoot);
+        if (found) return found;
+      }
+    }
+    return null;
+  }
+  const SEARCH_LINKS = [
+    ['番剧', 'bangumi'],
+    ['影视', 'pgc'],
+    ['综合', 'all'],
+  ];
+
+  function bewlySearchKeyword() {
+    if (win.location.hostname !== 'www.bilibili.com' || win.location.pathname !== '/') return '';
+    const q = new URLSearchParams(win.location.search);
+    return q.get('page') === 'SearchResults' ? (q.get('keyword') || '').trim() : '';
+  }
+
+  function buildSearchLinks() {
+    const bar = document.createElement('div');
+    bar.id = BEWLY_BAR_ID;
+    bar.style.cssText =
+      'display:flex;align-items:center;gap:6px;width:fit-content;margin:8px 0 0;' +
+      'font:13px/1.4 system-ui,-apple-system,sans-serif;color:inherit;';
+    const label = document.createElement('span');
+    label.textContent = '在 B站搜索页打开：';
+    label.style.opacity = '.7';
+    bar.appendChild(label);
+    for (const [text, type] of SEARCH_LINKS) {
+      const a = document.createElement('a');
+      a.textContent = text;
+      a.dataset.type = type;
+      a.target = '_blank';
+      a.rel = 'noopener';
+      a.style.cssText =
+        'padding:2px 10px;border-radius:999px;background:#00aeec;color:#fff;text-decoration:none;cursor:pointer;';
+      bar.appendChild(a);
+    }
+    return bar;
+  }
+
+  let searchBar = null;
+
+  // BewlyCat is a single-page app: watch the address instead of page loads.
+  function keepBewlySearchLinks() {
+    if (win.location.hostname !== 'www.bilibili.com' || win.location.pathname !== '/') return;
+    setInterval(() => {
+      const keyword = bewlySearchKeyword();
+      if (!keyword) {
+        if (searchBar) searchBar.remove();
+        return;
+      }
+      // Only search the page (shadow roots included) while on search results.
+      const tabs = findDeep(BEWLY_TABS_SELECTOR);
+      if (!tabs) return;
+      if (!searchBar) searchBar = buildSearchLinks();
+      const bar = searchBar;
+      // BewlyCat re-renders its tabs; keep the links right after them.
+      if (tabs.nextElementSibling !== bar) tabs.after(bar);
+      for (const a of bar.querySelectorAll('a')) {
+        a.href =
+          'https://search.bilibili.com/' + a.dataset.type + '?keyword=' + encodeURIComponent(keyword);
+      }
+    }, 800);
+  }
+
   // Page proxy first: it decides which kind of play URLs this page gets.
   loadPageViaProxy();
   watchInlineScripts();
   keepCdnSettings();
+  keepBewlySearchLinks();
 })();
