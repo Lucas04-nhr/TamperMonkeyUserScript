@@ -1,10 +1,11 @@
 // ==UserScript==
 // @name         Bilibili Bangumi Area Unlock (self-hosted proxy)
 // @namespace    bili-unlock-for-self-hosted-proxy
-// @version      0.3.0
+// @version      0.4.0
 // @description  Send region-checked Bilibili bangumi API requests through your own reverse proxy
 // @match        https://www.bilibili.com/bangumi/play/*
 // @match        https://www.bilibili.com/bangumi/media/*
+// @icon         https://www.bilibili.com/favicon.ico
 // @updateURL    https://raw.githubusercontent.com/Lucas04-nhr/TamperMonkeyUserScript/main/bili_unlock.js
 // @downloadURL  https://raw.githubusercontent.com/Lucas04-nhr/TamperMonkeyUserScript/main/bili_unlock.js
 // @run-at       document-start
