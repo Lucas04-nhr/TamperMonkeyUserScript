@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         Bilibili Bangumi Area Unlock (self-hosted proxy)
+// @name         Bilibili Bangumi Area Unlock
 // @namespace    bili-unlock-for-self-hosted-proxy
-// @version      0.9.0
-// @description  Send region-checked Bilibili bangumi requests through your own reverse proxy, and switch the video/audio CDN on all video pages
+// @version      0.10.0
+// @description  Send region-checked Bilibili bangumi API requests through your own reverse proxy
 // @match        https://www.bilibili.com/video/*
 // @match        https://www.bilibili.com/bangumi/play/*
 // @match        https://www.bilibili.com/bangumi/media/*
@@ -214,12 +214,21 @@
   ];
 
   const CDN_TEST_TTL = 12 * 3600 * 1000; // re-test after 12 hours
-  const CDN_TEST_BYTES = 512 * 1024; // bytes downloaded per host
-  const CDN_TEST_TIMEOUT = 4000; // ms per host
+  const CDN_TEST_BYTES = 2 * 1024 * 1024; // bytes requested per host
+  const CDN_TEST_MIN_BYTES = 256 * 1024; // below this after the first byte: failed
+  const CDN_TEST_TIMEOUT = 6000; // ms per host
+
+  // Play URLs differ by where they were requested from: pages loaded through
+  // the proxy get URLs signed for mainland China, other pages get overseas
+  // URLs (which can include Akamai). The fastest host differs, so each kind
+  // keeps its own test result.
+  let pageViaProxy = false;
+  const cdnContext = () => (pageViaProxy ? 'mainland' : 'overseas');
+  const CONTEXT_LABEL = { mainland: '大陆地址', overseas: '海外地址' };
 
   // Mode: 'auto' (fastest from the local test), 'original' (no change) or a host.
   const getCdnMode = () => GM_getValue('cdnMode', 'auto');
-  const getCdnTest = () => GM_getValue('cdnTest', null);
+  const getCdnTest = () => GM_getValue('cdnTest:' + cdnContext(), null);
 
   function cdnTestFresh() {
     const t = getCdnTest();
@@ -403,17 +412,48 @@
   let cdnTestTimer = null;
   let cdnStatusListener = null;
 
+  let cdnWaitingForPause = false;
+
+  const playingVideo = () =>
+    [...document.querySelectorAll('video')].find((v) => !v.paused && !v.ended && v.readyState > 2);
+
   function scheduleCdnTest(force) {
     if (cdnTestRunning || cdnTestTimer || !cdnSample) return;
     if (!force && (getCdnMode() !== 'auto' || cdnTestFresh())) return;
-    // Let the page and the first segments load first.
-    cdnTestTimer = setTimeout(runCdnTest, force ? 0 : 5000);
+    if (force) {
+      cdnTestTimer = setTimeout(runCdnTest, 0);
+      return;
+    }
+    // Let the page settle, then test only while no video is playing, so the
+    // player's own downloads do not share the bandwidth with the test.
+    cdnTestTimer = setTimeout(() => {
+      cdnTestTimer = null;
+      const v = playingVideo();
+      if (!v) {
+        runCdnTest();
+        return;
+      }
+      if (cdnWaitingForPause) return;
+      cdnWaitingForPause = true;
+      notifyCdnStatus();
+      v.addEventListener(
+        'pause',
+        () => {
+          cdnWaitingForPause = false;
+          scheduleCdnTest();
+        },
+        { once: true }
+      );
+    }, 5000);
   }
 
+  // Throughput from the first byte on, so connection setup and the round
+  // trip to far-away hosts do not count as slow bandwidth.
   async function measure(url) {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), CDN_TEST_TIMEOUT);
-    const t0 = performance.now();
+    let tFirst = 0;
+    let tLast = 0;
     let bytes = 0;
     try {
       const res = await origFetch.call(win, url, {
@@ -427,7 +467,13 @@
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
-        bytes += value.length;
+        const now = performance.now();
+        if (!tFirst) {
+          tFirst = now; // bytes of the first chunk are not counted
+        } else {
+          bytes += value.length;
+        }
+        tLast = now;
         if (bytes >= CDN_TEST_BYTES) {
           reader.cancel().catch(() => {});
           break;
@@ -438,8 +484,8 @@
     } finally {
       clearTimeout(timer);
     }
-    const seconds = (performance.now() - t0) / 1000;
-    return bytes >= 16 * 1024 ? bytes / seconds : 0;
+    const seconds = (tLast - tFirst) / 1000;
+    return bytes >= CDN_TEST_MIN_BYTES && seconds > 0 ? bytes / seconds : 0;
   }
 
   async function runCdnTest() {
@@ -465,7 +511,7 @@
     for (const key in results) if (results[key] > results[best]) best = key;
     if (!results[best]) best = 'original';
 
-    GM_setValue('cdnTest', { at: Date.now(), best, results });
+    GM_setValue('cdnTest:' + cdnContext(), { at: Date.now(), best, results });
     log('CDN test done, fastest:', best);
     cdnTestRunning = false;
     notifyCdnStatus();
@@ -489,12 +535,14 @@
   function statusText() {
     const mode = getCdnMode();
     const t = getCdnTest();
-    if (cdnTestRunning) return '正在测速…';
+    const ctx = CONTEXT_LABEL[cdnContext()] + '：';
+    if (cdnTestRunning) return ctx + '正在测速…';
     if (mode === 'original') return '不修改 B站返回的地址';
     if (mode !== 'auto') return '固定使用 ' + cdnLabel(mode);
-    if (!cdnTestFresh()) return cdnSample ? '尚未测速，本次使用 B站原始地址' : '等待播放地址后自动测速';
+    if (cdnWaitingForPause) return ctx + '视频暂停后开始测速，本次使用 B站原始地址';
+    if (!cdnTestFresh()) return ctx + (cdnSample ? '尚未测速，本次使用 B站原始地址' : '等待播放地址后自动测速');
     const time = new Date(t.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    return '最快：' + cdnLabel(t.best) + '（' + speedText(t.results[t.best]) + '，' + time + ' 测速）';
+    return ctx + '最快 ' + cdnLabel(t.best) + '（' + speedText(t.results[t.best]) + '，' + time + ' 测速）';
   }
 
   function notifyCdnStatus() {
@@ -556,8 +604,9 @@
       refresh();
     });
     retest.addEventListener('click', () => {
+      hint.textContent =
+        (playingVideo() ? '建议先暂停视频再测速，结果更准。' : '') + '测速完成后，刷新页面即可使用新结果。';
       scheduleCdnTest(true);
-      hint.textContent = '测速完成后，刷新页面即可使用新结果。';
     });
     // Keep the player's keyboard shortcuts and click handlers out of the way.
     for (const type of ['keydown', 'keyup', 'click', 'mousedown', 'wheel']) {
@@ -723,6 +772,8 @@
       // sessionStorage unavailable: carry on
     }
 
+    pageViaProxy = true;
+
     // Discard the original (region-blocked) page before any of its scripts
     // run. Do not use window.stop(): it marks the parser as aborted, and the
     // browser then ignores document.write() for the rest of this page load.
@@ -731,6 +782,7 @@
     const target = proxy + win.location.pathname + win.location.search;
     const fallback = (why) => {
       console.warn('[area-unlock] Page proxy failed:', why);
+      pageViaProxy = false;
       try {
         sessionStorage.setItem(BYPASS_KEY, '1');
       } catch (e) {
@@ -767,7 +819,8 @@
     });
   }
 
-  watchInlineScripts();
+  // Page proxy first: it decides which kind of play URLs this page gets.
   loadPageViaProxy();
+  watchInlineScripts();
   keepCdnSettings();
 })();
