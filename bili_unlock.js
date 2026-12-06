@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili Bangumi Area Unlock
 // @namespace    bili-unlock-for-self-hosted-proxy
-// @version      0.6.0
+// @version      0.7.1
 // @description  Send region-checked Bilibili bangumi API requests through your own reverse proxy
 // @match        https://www.bilibili.com/bangumi/play/*
 // @match        https://www.bilibili.com/bangumi/media/*
@@ -36,7 +36,13 @@
     /^\/pgc\/view\/web\/season$/,
     /^\/pgc\/view\/web\/ep\/list$/,
     /^\/x\/web-interface\/zone$/,
+    /^\/pgc\/season\/episode\/web\/info$/,
   ];
+
+  // www.bilibili.com pages whose HTML is rendered with the region already
+  // decided (the bangumi player ships an "AreaLimitPanel" in its SSR data).
+  // These pages are fetched again through the proxy and replace the original.
+  const PROXIED_PAGE = /^\/bangumi\/play\//;
 
   const DEBUG = true;
 
@@ -230,20 +236,69 @@
     );
   };
 
-  // ---- Drop failed play info embedded in the HTML --------------------------
-  // The page can ship play info that was already region-checked on the server.
-  // If that copy is an error, hide it so the player asks the API instead.
+  // ---- Re-fetch the page HTML through the proxy ----------------------------
+  // The hooks above stay in place: document.open() keeps the same window.
+  // If anything fails, reload once without the proxy so the page still works.
 
-  for (const key of ['__playinfo__', 'playurlSSRData']) {
-    let value;
-    Object.defineProperty(win, key, {
-      configurable: true,
-      get: () => value,
-      set: (v) => {
-        const failed = v && typeof v === 'object' && 'code' in v && v.code !== 0;
-        if (failed) log('dropped embedded', key, v.code);
-        value = failed ? undefined : v;
-      },
+  const BYPASS_KEY = 'area-unlock-bypass';
+
+  function loadPageViaProxy() {
+    const proxy = getProxy();
+    if (!proxy || !PROXIED_PAGE.test(win.location.pathname)) return;
+
+    try {
+      if (sessionStorage.getItem(BYPASS_KEY)) {
+        sessionStorage.removeItem(BYPASS_KEY);
+        console.warn('[area-unlock] Page proxy failed last time; loading the page directly.');
+        return;
+      }
+    } catch (e) {
+      // sessionStorage unavailable: carry on
+    }
+
+    // Discard the original (region-blocked) page before any of its scripts
+    // run. Do not use window.stop(): it marks the parser as aborted, and the
+    // browser then ignores document.write() for the rest of this page load.
+    document.open();
+
+    const target = proxy + win.location.pathname + win.location.search;
+    const fallback = (why) => {
+      console.warn('[area-unlock] Page proxy failed:', why);
+      try {
+        sessionStorage.setItem(BYPASS_KEY, '1');
+      } catch (e) {
+        return;
+      }
+      win.location.reload();
+    };
+
+    buildCookie().then((cookie) => {
+      GM_xmlhttpRequest({
+        method: 'GET',
+        url: target,
+        timeout: 20000,
+        headers: {
+          'X-Bili-Cookie': cookie,
+          'X-Proxy-Token': GM_getValue('token', ''),
+          Accept: 'text/html',
+        },
+        onload: (r) => {
+          const finalUrl = r.finalUrl || target;
+          const isHtml = /content-type:\s*text\/html/i.test(r.responseHeaders || '');
+          // A redirect away from the proxy means the token was rejected.
+          if (r.status !== 200 || !isHtml || !finalUrl.startsWith(proxy)) {
+            fallback('status ' + r.status + ', final URL ' + finalUrl);
+            return;
+          }
+          log('page loaded via proxy', win.location.pathname);
+          document.write(r.responseText);
+          document.close();
+        },
+        onerror: () => fallback('network error'),
+        ontimeout: () => fallback('timeout'),
+      });
     });
   }
+
+  loadPageViaProxy();
 })();
