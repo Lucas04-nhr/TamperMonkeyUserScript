@@ -1,10 +1,12 @@
 // ==UserScript==
 // @name         Bilibili Bangumi Area Unlock (self-hosted proxy)
-// @namespace    https://lucas04.top/
-// @version      0.2.0
+// @namespace    bili-unlock-for-self-hosted-proxy
+// @version      0.3.0
 // @description  Send region-checked Bilibili bangumi API requests through your own reverse proxy
 // @match        https://www.bilibili.com/bangumi/play/*
 // @match        https://www.bilibili.com/bangumi/media/*
+// @updateURL    https://raw.githubusercontent.com/Lucas04-nhr/TamperMonkeyUserScript/main/bili_unlock.js
+// @downloadURL  https://raw.githubusercontent.com/Lucas04-nhr/TamperMonkeyUserScript/main/bili_unlock.js
 // @run-at       document-start
 // @sandbox      JavaScript
 // @inject-into  page
