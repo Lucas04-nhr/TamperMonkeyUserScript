@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili Bangumi Area Unlock
 // @namespace    bili-unlock-for-self-hosted-proxy
-// @version      0.12.1
+// @version      0.13.0
 // @description  Send region-checked Bilibili bangumi API requests through your own reverse proxy
 // @match        https://www.bilibili.com/video/*
 // @match        https://www.bilibili.com/bangumi/play/*
@@ -118,10 +118,53 @@
     if (v !== null && v.trim()) GM_setValue('token', v.trim());
   });
 
+  // ---- Direct route check ---------------------------------------------------
+  // If the browser already reaches Bilibili from a mainland IP (e.g. a proxy
+  // rule sends api/www.bilibili.com through a server in China), this script
+  // must not proxy anything: rebuilding a page that already came from China
+  // breaks it. The last result is kept so the next page can decide at once;
+  // every page checks again and reloads if the route has changed.
+
+  const ROUTE_KEY = 'directRoute'; // { mainland: boolean, at: ms }
+  const cachedRoute = GM_getValue(ROUTE_KEY, null);
+  let directMainland = !!(cachedRoute && cachedRoute.mainland);
+
+  // Resolves true (mainland), false (not mainland) or null (check failed).
+  function checkDirectRoute() {
+    return new Promise((resolve) => {
+      GM_xmlhttpRequest({
+        method: 'GET',
+        url: 'https://api.bilibili.com/x/web-interface/zone',
+        anonymous: true,
+        nocache: true,
+        timeout: 5000,
+        onload: (r) => {
+          let d = null;
+          try {
+            const j = JSON.parse(r.responseText);
+            if (j && j.code === 0) d = j.data;
+          } catch (e) {
+            // not JSON
+          }
+          if (!d) return resolve(null);
+          const mainland = d.country_code === 86 && !/香港|澳门|澳門|台湾|台灣/.test(d.province || '');
+          GM_setValue(ROUTE_KEY, { mainland, at: Date.now() });
+          directMainland = mainland;
+          log('direct route:', d.country, d.province || '', mainland ? '-> mainland, proxy not used' : '-> not mainland, proxy used');
+          resolve(mainland);
+        },
+        onerror: () => resolve(null),
+        ontimeout: () => resolve(null),
+      });
+    });
+  }
+
+  const routeCheck = checkDirectRoute();
+
   // Return the proxy URL for a request that should be proxied, otherwise null.
   function toProxyUrl(raw, method) {
     const proxy = getProxy();
-    if (!proxy) return null;
+    if (!proxy || directMainland) return null;
     if (String(method || 'GET').toUpperCase() !== 'GET') return null;
     let u;
     try {
@@ -167,6 +210,7 @@
         method: 'GET',
         url,
         timeout: 15000,
+        nocache: true,
         headers: {
           'X-Bili-Cookie': cookie,
           'X-Proxy-Token': GM_getValue('token', ''),
@@ -245,7 +289,7 @@
   // URLs (which can include Akamai). The fastest host differs, so each kind
   // keeps its own test result.
   let pageViaProxy = false;
-  const cdnContext = () => (pageViaProxy ? 'mainland' : 'overseas');
+  const cdnContext = () => (pageViaProxy || directMainland ? 'mainland' : 'overseas');
   const CONTEXT_LABEL = { mainland: '大陆地址', overseas: '海外地址' };
 
   // Mode: 'auto' (fastest from the local test), 'original' (no change) or a host.
@@ -786,6 +830,20 @@
   // If anything fails, reload once without the proxy so the page still works.
 
   const BYPASS_KEY = 'area-unlock-bypass';
+  const LATE_KEY = 'area-unlock-late-retry';
+
+  // On a fast reload (page served partly from the HTTP cache) the userscript
+  // manager can start this script after the page's own inline scripts. The
+  // region-blocked page is then already running and cannot be replaced safely.
+  function pageScriptsRan() {
+    if (document.readyState !== 'loading') return true;
+    // Only Bilibili's own scripts count; other extensions inject their own.
+    const runs = (s) => !s.type || /javascript|module/i.test(s.type);
+    const ownInline = /__OGV_|__I18N_CONFIG__|webAbTest|playurlSSRData|__INITIAL_STATE__|__NEXT_DATA__|__MIRROR_CONFIG__/;
+    return [...document.scripts].some(
+      (s) => runs(s) && (s.src ? /\.(?:hdslb|bilibili)\.com\//.test(s.src) : ownInline.test(s.textContent))
+    );
+  }
 
   function loadPageViaProxy() {
     const proxy = getProxy();
@@ -793,6 +851,41 @@
       (p) => p.host === win.location.hostname && p.path.test(win.location.pathname)
     );
     if (!proxy || !page) return;
+
+    if (directMainland) {
+      // Load the page normally. If the route is no longer mainland, this
+      // page is region-blocked: reload, and the next load uses the proxy.
+      routeCheck.then((mainland) => {
+        if (mainland === false) {
+          log('direct route is no longer mainland; reloading through the proxy');
+          win.location.reload();
+        }
+      });
+      return;
+    }
+
+    if (pageScriptsRan()) {
+      let retried = false;
+      try {
+        retried = !!sessionStorage.getItem(LATE_KEY);
+        if (retried) sessionStorage.removeItem(LATE_KEY);
+        else sessionStorage.setItem(LATE_KEY, '1');
+      } catch (e) {
+        retried = true;
+      }
+      if (retried) {
+        console.warn('[area-unlock] Script started after the page again; page not proxied. Hard reload (Cmd+Shift+R) to retry.');
+        return;
+      }
+      console.warn('[area-unlock] Script started after the page scripts; reloading once.');
+      win.location.reload();
+      return;
+    }
+    try {
+      sessionStorage.removeItem(LATE_KEY);
+    } catch (e) {
+      // ignore
+    }
 
     try {
       if (sessionStorage.getItem(BYPASS_KEY)) {
@@ -828,12 +921,20 @@
         method: 'GET',
         url: target,
         timeout: 20000,
+        nocache: true,
         headers: {
           'X-Bili-Cookie': cookie,
           'X-Proxy-Token': GM_getValue('token', ''),
           Accept: 'text/html',
         },
-        onload: (r) => {
+        onload: async (r) => {
+          // The route check runs at the same time and is normally done first.
+          if ((await routeCheck) === true) {
+            log('direct route is mainland; loading the page without the proxy');
+            pageViaProxy = false;
+            win.location.reload();
+            return;
+          }
           const finalUrl = r.finalUrl || target;
           const isHtml = /content-type:\s*text\/html/i.test(r.responseHeaders || '');
           // A redirect away from the proxy means the token was rejected.
