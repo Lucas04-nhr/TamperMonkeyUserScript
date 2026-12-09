@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili Bangumi Area Unlock
 // @namespace    bili-unlock-for-self-hosted-proxy
-// @version      0.13.0
+// @version      0.13.1
 // @description  Send region-checked Bilibili bangumi API requests through your own reverse proxy
 // @match        https://www.bilibili.com/video/*
 // @match        https://www.bilibili.com/bangumi/play/*
@@ -67,6 +67,21 @@
 
   const win = unsafeWindow;
   const log = (...args) => DEBUG && console.debug('[area-unlock]', ...args);
+
+  // Decision trail kept in sessionStorage: console output from the start of
+  // a page load is easily lost, this survives reloads within the tab.
+  const T0 = performance.now();
+  function trace(msg) {
+    if (!DEBUG) return;
+    try {
+      const a = JSON.parse(sessionStorage.getItem('area-unlock-trace') || '[]');
+      a.push(Math.round(performance.now()) + 'ms ' + msg);
+      sessionStorage.setItem('area-unlock-trace', JSON.stringify(a.slice(-30)));
+    } catch (e) {
+      // ignore
+    }
+  }
+  trace('start ' + location.pathname + ' readyState=' + document.readyState + ' scripts=' + document.scripts.length);
 
   // Normalize to "https://host[:port][/base]" without a trailing slash; empty if invalid.
   function normalizeProxy(value) {
@@ -150,6 +165,7 @@
           const mainland = d.country_code === 86 && !/香港|澳门|澳門|台湾|台灣/.test(d.province || '');
           GM_setValue(ROUTE_KEY, { mainland, at: Date.now() });
           directMainland = mainland;
+          trace('route check: ' + d.country + ' mainland=' + mainland);
           log('direct route:', d.country, d.province || '', mainland ? '-> mainland, proxy not used' : '-> not mainland, proxy used');
           resolve(mainland);
         },
@@ -830,7 +846,6 @@
   // If anything fails, reload once without the proxy so the page still works.
 
   const BYPASS_KEY = 'area-unlock-bypass';
-  const LATE_KEY = 'area-unlock-late-retry';
 
   // On a fast reload (page served partly from the HTTP cache) the userscript
   // manager can start this script after the page's own inline scripts. The
@@ -851,11 +866,13 @@
       (p) => p.host === win.location.hostname && p.path.test(win.location.pathname)
     );
     if (!proxy || !page) return;
+    trace('page: cachedMainland=' + directMainland + ' scriptsRan=' + pageScriptsRan());
 
     if (directMainland) {
       // Load the page normally. If the route is no longer mainland, this
       // page is region-blocked: reload, and the next load uses the proxy.
       routeCheck.then((mainland) => {
+        trace('normal load, check said ' + mainland);
         if (mainland === false) {
           log('direct route is no longer mainland; reloading through the proxy');
           win.location.reload();
@@ -865,26 +882,14 @@
     }
 
     if (pageScriptsRan()) {
-      let retried = false;
-      try {
-        retried = !!sessionStorage.getItem(LATE_KEY);
-        if (retried) sessionStorage.removeItem(LATE_KEY);
-        else sessionStorage.setItem(LATE_KEY, '1');
-      } catch (e) {
-        retried = true;
-      }
-      if (retried) {
-        console.warn('[area-unlock] Script started after the page again; page not proxied. Hard reload (Cmd+Shift+R) to retry.');
-        return;
-      }
-      console.warn('[area-unlock] Script started after the page scripts; reloading once.');
-      win.location.reload();
+      // Reloading does not help: the next normal load is just as fast.
+      trace('late, page not proxied');
+      console.warn(
+        '[area-unlock] Script started after the page scripts; page not proxied. ' +
+          'Set Tampermonkey > Settings (Advanced) > Content Script API to "UserScripts API Dynamic", ' +
+          'or hard reload (Cmd+Shift+R).'
+      );
       return;
-    }
-    try {
-      sessionStorage.removeItem(LATE_KEY);
-    } catch (e) {
-      // ignore
     }
 
     try {
@@ -898,6 +903,7 @@
     }
 
     pageViaProxy = true;
+    trace('document.open');
 
     // Discard the original (region-blocked) page before any of its scripts
     // run. Do not use window.stop(): it marks the parser as aborted, and the
@@ -907,6 +913,7 @@
     const target = proxy + page.prefix + win.location.pathname + win.location.search;
     const fallback = (why) => {
       console.warn('[area-unlock] Page proxy failed:', why);
+      trace('page proxy failed: ' + why);
       pageViaProxy = false;
       try {
         sessionStorage.setItem(BYPASS_KEY, '1');
@@ -943,6 +950,7 @@
             return;
           }
           log('page loaded via proxy', win.location.pathname);
+          trace('written via proxy, ' + r.responseText.length + ' bytes, areaLimit=' + /AreaLimit/.test(r.responseText));
           document.write(transformPlayInfoInText(r.responseText));
           document.close();
         },
